@@ -8,9 +8,9 @@ A Microsoft Fabric portfolio project demonstrating a secure translytical archite
 
 A sales application must:
 
-- create customer orders through a controlled write path
+- create customer orders through a controlled, idempotent write path
 - validate customers, products, quantities, pricing, discounts, and due dates
-- protect against duplicate client requests
+- protect against duplicate client requests while safely supporting retries
 - commit an order header and line atomically
 - roll back the complete operation on failure
 - expose operational data through a programmatic API
@@ -59,7 +59,7 @@ The two-stage Fabric Deployment Pipeline promotes database and GraphQL definitio
 | Fabric SQL Database | Transactional source for reference data and operational orders. |
 | `SalesLT` schema | AdventureWorksLT-derived customer and product reference data. |
 | `ops` schema | Controlled operational order model. |
-| `ops.CreateSalesOrder` | Transactional write procedure for a single-line order. |
+| `ops.CreateSalesOrder` | Transactional, fully idempotent write procedure for a single-line order. |
 | API for GraphQL | Read queries and the controlled stored-procedure mutation. |
 | Automatic mirroring | Replicates supported SQL tables to OneLake. |
 | SQL analytics endpoint | Read-only analytical access to mirrored data. |
@@ -128,14 +128,18 @@ The `ops.CreateSalesOrder` procedure creates a single-line order and implements:
 7. current product-price capture
 8. subtotal calculation with fixed-precision decimal types
 9. header and line insertion in one transaction
-10. rollback through `TRY/CATCH`, `XACT_STATE()`, and `XACT_ABORT`
-11. return of the created order identifiers and calculated values
+10. rollback through `TRY/CATCH`, `@@TRANCOUNT`, and `RAISERROR` error handling
+11. true idempotency using optimistic concurrency
+12. return of the created or existing order identifiers, calculated values, and execution result status
 
-### Duplicate-request protection
+### Idempotency and duplicate-request protection
 
-`ClientOrderReference` is protected by a unique database index. Two concurrent requests cannot create duplicate orders with the same reference.
+`ClientOrderReference` is enforced by a unique database index, and `ops.CreateSalesOrder` implements full repeatable-response idempotency using an optimistic concurrency pattern:
 
-This is **duplicate-request protection**, not full repeatable-response idempotency. A repeated reference is rejected by the database rather than returning the previously created `SalesOrderID`.
+1. **Fast path (`SUCCESS_IDEMPOTENT`):** Before opening the write path, the procedure checks whether an order with the given `ClientOrderReference` already exists. If found, it immediately returns the existing order record and sets the `Result` flag to `SUCCESS_IDEMPOTENT` instead of raising an error.
+2. **Concurrent race-condition handling (`SUCCESS_IDEMPOTENT_RACE_CONDITION`):** If two clients submit identical requests within the same millisecond and both pass the initial existence check simultaneously, the unique index enforces data integrity by raising SQL Server duplicate-key error `2627` or `2601`. The procedure's `TRY/CATCH` block intercepts the constraint violation, rolls back the conflicting transaction cleanly, retrieves the committed existing order, and returns it to the caller with the `Result` flag set to `SUCCESS_IDEMPOTENT_RACE_CONDITION`.
+
+This guarantees both zero duplicate orders and safe, deterministic client retries without HTTP 500 errors.
 
 ## GraphQL API
 
@@ -166,7 +170,9 @@ The mutation maps to `ops.CreateSalesOrder` and returns:
 - `SubTotal`
 - `Result`
 
-Direct create, update, and delete mutations for `SalesOrder` and `SalesOrderLine` are disabled in the Fabric API configuration. Applications must use `executeCreateSalesOrder`, preserving SQL validation and transactional integrity.
+The `Result` flag indicates the exact outcome of the request: `SUCCESS_CREATED` when the order is created for the first time, `SUCCESS_IDEMPOTENT` when the request is a safe retry for an already existing order (or `SUCCESS_IDEMPOTENT_RACE_CONDITION` when resolved after a concurrent millisecond-level race condition).
+
+Direct create, update, and delete mutations for `SalesOrder` and `SalesOrderLine` are disabled in the Fabric API configuration. Applications must use `executeCreateSalesOrder`, preserving SQL validation, idempotency, and transactional integrity.
 
 ### GraphQL contract limitation
 
@@ -250,6 +256,7 @@ Validated results include:
 - 542 AdventureWorksLT sample sales-order lines
 - transactional order creation
 - duplicate-request protection
+- successful idempotency validation (10 consecutive identical requests returned the same `SalesOrderID` without duplicating data)
 - invalid quantity rejection
 - nonexistent customer rejection
 - nonexistent product rejection
@@ -345,8 +352,8 @@ See [`docs/RESTORE.md`](docs/RESTORE.md) for the restore procedure.
 
 - Use `executeCreateSalesOrder` for writes.
 - Do not grant direct operational-table DML to the API write identity.
-- Use a new `ClientOrderReference` for each intended order.
-- Treat duplicate-reference errors as duplicate-request protection.
+- Use a new `ClientOrderReference` for each distinct intended order, and safely reuse the same `ClientOrderReference` when retrying failed or timed-out client calls.
+- Inspect the returned `Result` flag (`SUCCESS_CREATED`, `SUCCESS_IDEMPOTENT`, or `SUCCESS_IDEMPOTENT_RACE_CONDITION`) to distinguish initial creation from idempotent retries.
 - Refresh GraphQL metadata after supported database-schema changes.
 - Monitor OneLake replication before validating analytical freshness.
 - Recalculate `LineTotal` in analytical queries when the mirrored endpoint omits it.
@@ -382,6 +389,7 @@ Developed by Kamil Soszka with Microsoft Copilot used as the sole AI-assisted de
 
 - Microsoft Fabric SQL Database
 - transactional SQL and stored procedures
+- idempotent API design and optimistic concurrency
 - GraphQL API design
 - database roles and least privilege
 - OneLake automatic mirroring

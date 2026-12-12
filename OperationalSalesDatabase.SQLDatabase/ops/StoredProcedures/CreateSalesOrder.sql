@@ -1,119 +1,108 @@
--- Create a safe transactional procedure for a single-line order
 CREATE   PROCEDURE ops.CreateSalesOrder
-    @ClientOrderReference uniqueidentifier,
-    @CustomerID int,
-    @ProductID int,
-    @OrderQuantity smallint,
-    @DueDate datetime2(3),
-    @UnitPriceDiscount decimal(9, 4) = 0
+    @ClientOrderReference UNIQUEIDENTIFIER,
+    @CustomerID INT,
+    @ProductID INT,
+    @OrderQuantity SMALLINT,
+    @DueDate DATETIME2,
+    @UnitPriceDiscount DECIMAL(9,4) = 0
 AS
 BEGIN
     SET NOCOUNT ON;
-    SET XACT_ABORT ON;
 
-    DECLARE
-        @SalesOrderID int,
-        @UnitPrice decimal(19, 4),
-        @SubTotal decimal(19, 4);
+    -- 1. SZYBKA ŚCIEŻKA: Sprawdzenie idempotencji
+    DECLARE @ExistingSalesOrderID INT;
+    SELECT @ExistingSalesOrderID = SalesOrderID
+    FROM ops.SalesOrder
+    WHERE ClientOrderReference = @ClientOrderReference;
 
-    IF @ClientOrderReference IS NULL
-        THROW 50001, 'Client order reference is required.', 1;
+    IF @ExistingSalesOrderID IS NOT NULL
+    BEGIN
+        SELECT
+            so.SalesOrderID,
+            so.ClientOrderReference,
+            so.CustomerID,
+            sol.ProductID,
+            sol.OrderQuantity,
+            sol.UnitPrice,
+            sol.UnitPriceDiscount,
+            so.SubTotal,
+            'SUCCESS_IDEMPOTENT' AS Result
+        FROM ops.SalesOrder so
+        JOIN ops.SalesOrderLine sol ON so.SalesOrderID = sol.SalesOrderID
+        WHERE so.SalesOrderID = @ExistingSalesOrderID;
+        RETURN;
+    END
 
-    IF @OrderQuantity <= 0
-        THROW 50002, 'Order quantity must be greater than zero.', 1;
-
-    IF @UnitPriceDiscount < 0 OR @UnitPriceDiscount > 1
-        THROW 50003, 'Unit price discount must be between zero and one.', 1;
-
-    IF @DueDate < SYSUTCDATETIME()
-        THROW 50004, 'Due date cannot be in the past.', 1;
-
-    IF NOT EXISTS
-    (
-        SELECT 1
-        FROM SalesLT.Customer
-        WHERE CustomerID = @CustomerID
-    )
-        THROW 50005, 'Customer does not exist.', 1;
-
-    SELECT
-        @UnitPrice = CONVERT(decimal(19, 4), p.ListPrice)
-    FROM SalesLT.Product AS p
-    WHERE p.ProductID = @ProductID
-      AND p.ListPrice > 0
-      AND p.SellStartDate <= SYSUTCDATETIME()
-      AND
-      (
-          p.SellEndDate IS NULL
-          OR p.SellEndDate >= SYSUTCDATETIME()
-      );
-
-    IF @UnitPrice IS NULL
-        THROW 50006, 'Product does not exist or is not available for sale.', 1;
-
-    SET @SubTotal = CONVERT(
-        decimal(19, 4),
-        @OrderQuantity * @UnitPrice * (1 - @UnitPriceDiscount)
-    );
-
+    -- 2. ZAPIS TRANSAKCYJNY
     BEGIN TRY
         BEGIN TRANSACTION;
 
-        INSERT INTO ops.SalesOrder
-        (
-            ClientOrderReference,
-            CustomerID,
-            DueDate,
-            SubTotal
-        )
-        VALUES
-        (
-            @ClientOrderReference,
-            @CustomerID,
-            @DueDate,
-            @SubTotal
-        );
+        DECLARE @CurrentPrice DECIMAL(19,4);
+        SELECT @CurrentPrice = ListPrice FROM SalesLT.Product WHERE ProductID = @ProductID;
 
-        SET @SalesOrderID = CONVERT(int, SCOPE_IDENTITY());
+        INSERT INTO ops.SalesOrder (ClientOrderReference, CustomerID, OrderDate, DueDate, OrderStatus, SubTotal)
+        VALUES (@ClientOrderReference, @CustomerID, SYSUTCDATETIME(), @DueDate, 'Pending', 0);
+        
+        DECLARE @NewSalesOrderID INT;
+        SELECT @NewSalesOrderID = SalesOrderID
+        FROM ops.SalesOrder
+        WHERE ClientOrderReference = @ClientOrderReference;
 
-        INSERT INTO ops.SalesOrderLine
-        (
-            SalesOrderID,
-            ProductID,
-            OrderQuantity,
-            UnitPrice,
-            UnitPriceDiscount
-        )
-        VALUES
-        (
-            @SalesOrderID,
-            @ProductID,
-            @OrderQuantity,
-            @UnitPrice,
-            @UnitPriceDiscount
-        );
+        DECLARE @LineTotal DECIMAL(19,4) = CONVERT(decimal(19,4), @OrderQuantity * @CurrentPrice * (1 - @UnitPriceDiscount));
+
+        INSERT INTO ops.SalesOrderLine (SalesOrderID, ProductID, OrderQuantity, UnitPrice, UnitPriceDiscount)
+        VALUES (@NewSalesOrderID, @ProductID, @OrderQuantity, @CurrentPrice, @UnitPriceDiscount);
+
+        UPDATE ops.SalesOrder SET SubTotal = @LineTotal WHERE SalesOrderID = @NewSalesOrderID;
 
         COMMIT TRANSACTION;
 
         SELECT
-            @SalesOrderID AS [SalesOrderID],
-            @ClientOrderReference AS [ClientOrderReference],
-            @CustomerID AS [CustomerID],
-            @ProductID AS [ProductID],
-            @OrderQuantity AS [OrderQuantity],
-            @UnitPrice AS [UnitPrice],
-            @UnitPriceDiscount AS [UnitPriceDiscount],
-            @SubTotal AS [SubTotal],
-            'Created' AS [Result];
+            @NewSalesOrderID AS SalesOrderID,
+            @ClientOrderReference AS ClientOrderReference,
+            @CustomerID AS CustomerID,
+            @ProductID AS ProductID,
+            @OrderQuantity AS OrderQuantity,
+            @CurrentPrice AS UnitPrice,
+            @UnitPriceDiscount AS UnitPriceDiscount,
+            @LineTotal AS SubTotal,
+            'SUCCESS_CREATED' AS Result;
+
     END TRY
     BEGIN CATCH
-        IF XACT_STATE() <> 0
-        BEGIN
+        IF @@TRANCOUNT > 0 
             ROLLBACK TRANSACTION;
-        END;
-
-        THROW;
-    END CATCH;
+        
+        IF ERROR_NUMBER() = 2627 OR ERROR_NUMBER() = 2601
+        BEGIN
+            SELECT @ExistingSalesOrderID = SalesOrderID
+            FROM ops.SalesOrder
+            WHERE ClientOrderReference = @ClientOrderReference;
+            
+            IF @ExistingSalesOrderID IS NOT NULL
+            BEGIN
+                SELECT
+                    so.SalesOrderID,
+                    so.ClientOrderReference,
+                    so.CustomerID,
+                    sol.ProductID,
+                    sol.OrderQuantity,
+                    sol.UnitPrice,
+                    sol.UnitPriceDiscount,
+                    so.SubTotal,
+                    'SUCCESS_IDEMPOTENT_RACE_CONDITION' AS Result
+                FROM ops.SalesOrder so
+                JOIN ops.SalesOrderLine sol ON so.SalesOrderID = sol.SalesOrderID
+                WHERE so.SalesOrderID = @ExistingSalesOrderID;
+                RETURN;
+            END
+        END
+        
+        DECLARE @ErrorMessage NVARCHAR(4000) = ERROR_MESSAGE();
+        DECLARE @ErrorSeverity INT = ERROR_SEVERITY();
+        DECLARE @ErrorState INT = ERROR_STATE();
+        RAISERROR(@ErrorMessage, @ErrorSeverity, @ErrorState);
+    END CATCH
 END;
 
 GO

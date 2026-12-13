@@ -1,8 +1,18 @@
 # Fabric Operational Sales API
 
+[![CI](https://github.com/kamilsoszka/10_Fabric_Operational_Sales_API/actions/workflows/ci.yml/badge.svg)](https://github.com/kamilsoszka/10_Fabric_Operational_Sales_API/actions/workflows/ci.yml)
+[![Microsoft Fabric](https://img.shields.io/badge/Microsoft_Fabric-Translytical-742774?logo=microsoft&logoColor=white)](#architecture)
+[![GraphQL](https://img.shields.io/badge/API-GraphQL-E10098?logo=graphql&logoColor=white)](#graphql-api)
+[![SQL Database](https://img.shields.io/badge/Database-Fabric_SQL_Database-0078D4?logo=microsoftsqlserver&logoColor=white)](#operational-data-model)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A Microsoft Fabric portfolio project demonstrating a secure translytical architecture that combines transactional sales-order processing, automatic OneLake mirroring, read-only analytical access, a controlled GraphQL API, native Git integration, and a Development-to-Test Deployment Pipeline.
+A Microsoft Fabric portfolio project demonstrating a secure translytical architecture that combines transactional sales-order processing, automatic OneLake mirroring, read-only analytical access, a controlled GraphQL API, automated GitHub Actions CI, native Git integration, and a Development-to-Test Deployment Pipeline.
+
+## TL;DR
+
+- **Problem:** Uncontrolled OLTP writes from client applications risk duplicate orders, partial commits, and bypassed business rules, while running analytical queries directly against the transactional database degrades OLTP performance.
+- **Solution:** Built a translytical architecture in Microsoft Fabric using an idempotent T-SQL stored procedure (`ops.CreateSalesOrder`), a least-privilege GraphQL API (direct table mutations disabled), automatic OneLake mirroring to a read-only SQL analytics endpoint, and GitHub Actions CI (`Pytest` + `Ruff`) gating `Dev -> Test` Deployment Pipeline promotion.
+- **Result:** Zero duplicate orders under concurrent retries (10/10 idempotency test + millisecond race-condition protection), 100% atomic transaction rollback on failure, full OLTP/analytical workload isolation, and clean metadata-only `Development -> Test` deployment.
 
 ## Business scenario
 
@@ -29,8 +39,18 @@ flowchart LR
     OL --> ENDPOINT[SQL analytics endpoint]
 
     GIT[GitHub repository] <--> DEV[Development workspace]
-    DEV -->|Deployment Pipeline| TEST[Test workspace]
+    GIT --> CI[GitHub Actions CI: Pytest + Ruff]
+    DEV -->|Deployment Pipeline after CI passes| TEST[Test workspace]
 ```
+
+## Key Engineering Decisions
+
+| Decision | Rationale & Rejected Alternatives |
+| --- | --- |
+| **Stored procedure (`ops.CreateSalesOrder`) instead of direct GraphQL mutations** | Guarantees retry-safe idempotency (`ClientOrderReference`), authoritative server-side price capture, business-rule validation, and atomic header+line commits with `TRY/CATCH` rollback. *Rejected:* enabling auto-generated GraphQL `create`/`update`/`delete` mutations on `ops.SalesOrder` and `ops.SalesOrderLine`, which cannot enforce multi-table atomicity, server-side pricing, or idempotency. |
+| **Optimistic concurrency control (unique index + `TRY/CATCH`) instead of pessimistic locking** | Supports lock-free fast-path duplicate detection (`SUCCESS_IDEMPOTENT`) while deterministically resolving millisecond-level race conditions (`SUCCESS_IDEMPOTENT_RACE_CONDITION`) by catching SQL duplicate-key errors `2627`/`2601`. *Rejected:* pessimistic locks (`UPDLOCK`/`HOLDLOCK`/`SERIALIZABLE`), which increase lock contention and deadlock risk under concurrent API bursts. |
+| **Translytical architecture (Fabric SQL Database + automatic mirroring) instead of traditional ETL** | Eliminates custom ingestion pipelines and batch scheduling by replicating OLTP tables automatically to OneLake, isolating read-only analytical queries on the SQL analytics endpoint. *Rejected:* building and maintaining separate ETL/ELT pipelines (Data Factory or Spark notebooks) to copy transactional tables into a Lakehouse. |
+| **Least-privilege API access (`DENY` direct table DML)** | Separates `ops_api_reader` (`SELECT` only) and `ops_api_writer` (`EXECUTE` on `ops.CreateSalesOrder` with explicit `DENY INSERT/UPDATE/DELETE` on operational tables), preventing any API caller from bypassing procedure rules. *Rejected:* granting `db_datawriter` or direct table DML permissions to the API identity. |
 
 ## Project evidence
 
@@ -133,6 +153,8 @@ The `ops.CreateSalesOrder` procedure creates a single-line order and implements:
 12. return of the created or existing order identifiers, calculated values, and execution result status
 
 ### Idempotency and duplicate-request protection
+
+GraphQL mutations are not inherently idempotent per the official GraphQL specification; instead, this project achieves deterministic, retry-safe idempotency at the stored-procedure layer (`ops.CreateSalesOrder`).
 
 `ClientOrderReference` is enforced by a unique database index, and `ops.CreateSalesOrder` implements full repeatable-response idempotency using an optimistic concurrency pattern:
 
@@ -296,35 +318,44 @@ Data independence was confirmed through different database identifiers, `ClientO
 
 ## CI/CD
 
-The project uses:
+The project combines automated GitHub Actions verification with structured Fabric ALM promotion:
 
-- native GitHub source control
-- Fabric SQL Database project representation
-- GraphQL API definition as code
-- separate Development and Test workspaces
-- a two-stage Fabric Deployment Pipeline
+- **Automated Continuous Integration (`.github/workflows/ci.yml`):**
+  - Runs automatically on every `push` to prevent regressions.
+  - Executes **`Pytest`** to verify SQL and GraphQL contract invariants (including procedure definitions, constraints, and disabled direct table mutations).
+  - Executes **`Ruff`** for Python linting and formatting compliance.
+- **Source Control & Fabric Deployment Pipeline:**
+  - Native GitHub source control for Fabric SQL Database project definitions and GraphQL API definitions as code.
+  - Separate Development and Test workspaces managed through a two-stage Fabric Deployment Pipeline.
+  - Promotion from `Development -> Test` takes place **after GitHub Actions CI passes**, moving definitions and metadata while keeping environment-specific operational data isolated.
 
 The verified promotion path is:
 
 ```text
-Development --> Test
+GitHub Actions CI (Pytest + Ruff) pass --> Development --> Test
 ```
 
-The latest observed deployment completed successfully. Deployment moves definitions and metadata, not operational data. Environment-specific reference and transactional data remain isolated.
+The latest observed deployment completed successfully.
 
 ## Repository structure
 
 ```text
-fabric-operational-sales-api/
-├── OperationalSalesApi.GraphQLApi/
-├── OperationalSalesDatabase.SQLDatabase/
-├── docs/
-│   ├── OPERATIONS.md
-│   ├── RESTORE.md
-│   └── VALIDATION.sql
-├── screenshots/
-├── LICENSE
-└── README.md
+10_Fabric_Operational_Sales_API/
+|-- .github/
+|   +-- workflows/
+|       +-- ci.yml
+|-- OperationalSalesApi.GraphQLApi/
+|-- OperationalSalesDatabase.SQLDatabase/
+|-- docs/
+|   |-- OPERATIONS.md
+|   |-- RESTORE.md
+|   +-- VALIDATION.sql
+|-- screenshots/
+|-- tests/
+|-- LICENSE
+|-- README.md
+|-- pyproject.toml
++-- requirements-dev.txt
 ```
 
 Fabric-generated SQL Database and GraphQL definitions are changed in Microsoft Fabric and committed through native Fabric Git integration. They are not edited manually in GitHub.
@@ -369,16 +400,15 @@ See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) for operational procedures.
 
 ## Known limitations
 
+- **SQL Database in Microsoft Fabric (Preview):** SQL Database in Fabric, including its promotion through Fabric Deployment Pipelines, is a Preview capability, and platform behavior may evolve prior to General Availability.
+- **Asynchronous OneLake mirroring:** Mirroring from Fabric SQL Database to OneLake is asynchronous, so replication-monitor counts and analytical freshness in the SQL analytics endpoint can temporarily lag behind committed OLTP transactions.
+- **Computed column limitation (`LineTotal`):** Persisted computed columns such as `LineTotal` on `ops.SalesOrderLine` are not exposed in the mirrored SQL analytics endpoint and must be recalculated analytically from `OrderQuantity`, `UnitPrice`, and `UnitPriceDiscount`.
 - Fabric Trial capacity limits apply.
-- SQL Database deployment through Deployment Pipeline may be presented as a preview capability in the Fabric interface.
 - GraphQL can return generic messages for some stored-procedure errors.
 - Stored-procedure arguments appear nullable in the exported GraphQL SDL even when SQL logically requires them.
 - GraphQL schema metadata must be refreshed after relevant database-schema changes.
 - GraphQL introspection is disabled for requests.
-- OneLake mirroring is asynchronous.
-- Replication-monitor counts can lag behind the current source state.
-- Computed columns such as `LineTotal` are not exposed in the mirrored SQL analytics endpoint.
-- Some source SQL types can have different analytical representations, such as `uniqueidentifier` appearing as `varchar`.
+- Some source SQL types can have different analytical representations, such as `uniqueidentifier` appearing as `varchar` in the SQL analytics endpoint.
 - Database-level settings such as collation are not fully represented by Git integration.
 
 ## AI-assisted development disclosure
@@ -387,18 +417,17 @@ Developed by Kamil Soszka with Microsoft Copilot used as the sole AI-assisted de
 
 ## Skills demonstrated
 
-- Microsoft Fabric SQL Database
-- transactional SQL and stored procedures
-- idempotent API design and optimistic concurrency
-- GraphQL API design
-- database roles and least privilege
-- OneLake automatic mirroring
-- SQL analytics endpoint
-- GitHub integration
-- Fabric Deployment Pipelines
+- Microsoft Fabric SQL Database (Preview)
+- Transactional T-SQL and stored procedures
+- Idempotent API design and optimistic concurrency
+- GraphQL API design and contract governance
+- Database roles and least privilege
+- OneLake automatic mirroring and SQL analytics endpoint
+- CI/CD with GitHub Actions (`Pytest`, `Ruff`)
+- GitHub integration and Fabric Deployment Pipelines
 - Development and Test environment isolation
-- translytical architecture
-- validation and technical documentation
+- Translytical architecture
+- Validation and technical documentation
 
 ## License
 

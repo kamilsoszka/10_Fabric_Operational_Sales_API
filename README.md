@@ -11,8 +11,8 @@ A Microsoft Fabric portfolio project demonstrating a secure translytical archite
 ## TL;DR
 
 - **Problem:** Uncontrolled OLTP writes from client applications risk duplicate orders, partial commits, and bypassed business rules, while running analytical queries directly against the transactional database degrades OLTP performance.
-- **Solution:** Built a translytical architecture in Microsoft Fabric using an idempotent T-SQL stored procedure (`ops.CreateSalesOrder`), a least-privilege GraphQL API (direct table mutations disabled), automatic OneLake mirroring to a read-only SQL analytics endpoint, and GitHub Actions CI (`Pytest` + `Ruff`) gating `Dev -> Test` Deployment Pipeline promotion.
-- **Result:** Zero duplicate orders under concurrent retries (10/10 idempotency test + millisecond race-condition protection), 100% atomic transaction rollback on failure, full OLTP/analytical workload isolation, and clean metadata-only `Development -> Test` deployment.
+- **Solution:** Built a translytical architecture in Microsoft Fabric using an idempotent T-SQL stored procedure (`ops.CreateSalesOrder`), a least-privilege GraphQL API (direct table mutations disabled), automatic OneLake mirroring to a read-only SQL analytics endpoint, and GitHub Actions CI (`Pytest` + `Ruff`) before manual `Dev -> Test` Deployment Pipeline promotion.
+- **Result:** Sequential retries validated with zero duplicates (10/10 identical calls; concurrent race-condition handler implemented in T-SQL `TRY/CATCH`, not load-tested), rollback verified on invalid quantity, nonexistent customer, and nonexistent product, full OLTP/analytical workload isolation, and metadata-only `Development -> Test` deployment.
 
 ## Business scenario
 
@@ -38,9 +38,9 @@ flowchart LR
     MIRROR --> OL[(OneLake Delta tables)]
     OL --> ENDPOINT[SQL analytics endpoint]
 
-    GIT[GitHub repository] <--> DEV[Development workspace]
+    DEV[Development workspace] <-->|Git integration| GIT[GitHub repository: main]
     GIT --> CI[GitHub Actions CI: Pytest + Ruff]
-    DEV -->|Deployment Pipeline after CI passes| TEST[Test workspace]
+    DEV -->|Manual Deployment Pipeline after green CI on main| TEST[Test workspace]
 ```
 
 ## Key Engineering Decisions
@@ -48,7 +48,7 @@ flowchart LR
 | Decision | Rationale & Rejected Alternatives |
 | --- | --- |
 | **Stored procedure (`ops.CreateSalesOrder`) instead of direct GraphQL mutations** | Guarantees retry-safe idempotency (`ClientOrderReference`), authoritative server-side price capture, business-rule validation, and atomic header+line commits with `TRY/CATCH` rollback. *Rejected:* enabling auto-generated GraphQL `create`/`update`/`delete` mutations on `ops.SalesOrder` and `ops.SalesOrderLine`, which cannot enforce multi-table atomicity, server-side pricing, or idempotency. |
-| **Optimistic concurrency control (unique index + `TRY/CATCH`) instead of pessimistic locking** | Supports lock-free fast-path duplicate detection (`SUCCESS_IDEMPOTENT`) while deterministically resolving millisecond-level race conditions (`SUCCESS_IDEMPOTENT_RACE_CONDITION`) by catching SQL duplicate-key errors `2627`/`2601`. *Rejected:* pessimistic locks (`UPDLOCK`/`HOLDLOCK`/`SERIALIZABLE`), which increase lock contention and deadlock risk under concurrent API bursts. |
+| **Optimistic concurrency control (unique index + `TRY/CATCH`) instead of pessimistic locking** | Supports lock-free fast-path duplicate detection (`SUCCESS_IDEMPOTENT`) and implements deterministic conflict recovery (`SUCCESS_IDEMPOTENT_RACE_CONDITION`) by catching SQL duplicate-key errors `2627`/`2601` (sequential retries validated; concurrent race handler not load-tested). *Rejected:* pessimistic locks (`UPDLOCK`/`HOLDLOCK`/`SERIALIZABLE`), which increase lock contention and deadlock risk under concurrent API bursts. |
 | **Translytical architecture (Fabric SQL Database + automatic mirroring) instead of traditional ETL** | Eliminates custom ingestion pipelines and batch scheduling by replicating OLTP tables automatically to OneLake, isolating read-only analytical queries on the SQL analytics endpoint. *Rejected:* building and maintaining separate ETL/ELT pipelines (Data Factory or Spark notebooks) to copy transactional tables into a Lakehouse. |
 | **Least-privilege API access (`DENY` direct table DML)** | Separates `ops_api_reader` (`SELECT` only) and `ops_api_writer` (`EXECUTE` on `ops.CreateSalesOrder` with explicit `DENY INSERT/UPDATE/DELETE` on operational tables), preventing any API caller from bypassing procedure rules. *Rejected:* granting `db_datawriter` or direct table DML permissions to the API identity. |
 
@@ -79,7 +79,7 @@ The two-stage Fabric Deployment Pipeline promotes database and GraphQL definitio
 | Fabric SQL Database | Transactional source for reference data and operational orders. |
 | `SalesLT` schema | AdventureWorksLT-derived customer and product reference data. |
 | `ops` schema | Controlled operational order model. |
-| `ops.CreateSalesOrder` | Transactional, fully idempotent write procedure for a single-line order. |
+| `ops.CreateSalesOrder` | Transactional, idempotent write procedure for a single-line order. |
 | API for GraphQL | Read queries and the controlled stored-procedure mutation. |
 | Automatic mirroring | Replicates supported SQL tables to OneLake. |
 | SQL analytics endpoint | Read-only analytical access to mirrored data. |
@@ -87,6 +87,15 @@ The two-stage Fabric Deployment Pipeline promotes database and GraphQL definitio
 | Deployment Pipeline | Promotes definitions and metadata from Development to Test. |
 
 ## Operational data model
+
+### Baseline AdventureWorksLT dataset (Development)
+
+The Development database was seeded with the AdventureWorksLT sample dataset as baseline reference and historical data:
+
+- `847` AdventureWorksLT customers (`SalesLT.Customer`)
+- `295` AdventureWorksLT products (`SalesLT.Product`)
+- `32` AdventureWorksLT sample sales-order headers
+- `542` AdventureWorksLT sample sales-order lines
 
 ### `ops.SalesOrder`
 
@@ -149,19 +158,19 @@ The `ops.CreateSalesOrder` procedure creates a single-line order and implements:
 8. subtotal calculation with fixed-precision decimal types
 9. header and line insertion in one transaction
 10. rollback through `TRY/CATCH`, `@@TRANCOUNT`, and `RAISERROR` error handling
-11. true idempotency using optimistic concurrency
+11. idempotency using optimistic concurrency
 12. return of the created or existing order identifiers, calculated values, and execution result status
 
 ### Idempotency and duplicate-request protection
 
-GraphQL mutations are not inherently idempotent per the official GraphQL specification; instead, this project achieves deterministic, retry-safe idempotency at the stored-procedure layer (`ops.CreateSalesOrder`).
+GraphQL mutations are not inherently idempotent per the official GraphQL specification; instead, this project achieves retry-safe idempotency at the stored-procedure layer (`ops.CreateSalesOrder`).
 
-`ClientOrderReference` is enforced by a unique database index, and `ops.CreateSalesOrder` implements full repeatable-response idempotency using an optimistic concurrency pattern:
+`ClientOrderReference` is enforced by a unique database index, and `ops.CreateSalesOrder` implements repeatable-response idempotency using an optimistic concurrency pattern:
 
 1. **Fast path (`SUCCESS_IDEMPOTENT`):** Before opening the write path, the procedure checks whether an order with the given `ClientOrderReference` already exists. If found, it immediately returns the existing order record and sets the `Result` flag to `SUCCESS_IDEMPOTENT` instead of raising an error.
-2. **Concurrent race-condition handling (`SUCCESS_IDEMPOTENT_RACE_CONDITION`):** If two clients submit identical requests within the same millisecond and both pass the initial existence check simultaneously, the unique index enforces data integrity by raising SQL Server duplicate-key error `2627` or `2601`. The procedure's `TRY/CATCH` block intercepts the constraint violation, rolls back the conflicting transaction cleanly, retrieves the committed existing order, and returns it to the caller with the `Result` flag set to `SUCCESS_IDEMPOTENT_RACE_CONDITION`.
+2. **Concurrent race-condition handler (`SUCCESS_IDEMPOTENT_RACE_CONDITION`):** If two concurrent clients submit identical requests and both pass the initial existence check simultaneously, the unique index enforces data integrity by raising SQL Server duplicate-key error `2627` or `2601`. The procedure's `TRY/CATCH` block intercepts the constraint violation, rolls back the conflicting transaction cleanly, retrieves the committed existing order, and returns it to the caller with the `Result` flag set to `SUCCESS_IDEMPOTENT_RACE_CONDITION`.
 
-This guarantees both zero duplicate orders and safe, deterministic client retries without HTTP 500 errors.
+Sequential retry idempotency was validated across 10 consecutive identical requests. The concurrent race-condition handler (`SUCCESS_IDEMPOTENT_RACE_CONDITION`) is implemented in T-SQL via unique-index `TRY/CATCH` error handling and was not load-tested under parallel threads.
 
 ## GraphQL API
 
@@ -192,7 +201,7 @@ The mutation maps to `ops.CreateSalesOrder` and returns:
 - `SubTotal`
 - `Result`
 
-The `Result` flag indicates the exact outcome of the request: `SUCCESS_CREATED` when the order is created for the first time, `SUCCESS_IDEMPOTENT` when the request is a safe retry for an already existing order (or `SUCCESS_IDEMPOTENT_RACE_CONDITION` when resolved after a concurrent millisecond-level race condition).
+The `Result` flag indicates the exact outcome of the request: `SUCCESS_CREATED` when the order is created for the first time, `SUCCESS_IDEMPOTENT` when the request is a safe retry for an already existing order (or `SUCCESS_IDEMPOTENT_RACE_CONDITION` when resolved after a concurrent race condition).
 
 Direct create, update, and delete mutations for `SalesOrder` and `SalesOrderLine` are disabled in the Fabric API configuration. Applications must use `executeCreateSalesOrder`, preserving SQL validation, idempotency, and transactional integrity.
 
@@ -247,9 +256,9 @@ Microsoft Fabric automatically mirrors supported SQL tables to OneLake. The SQL 
 - exposes mirrored operational and reference tables
 - reflects environment-specific operational data independently of Deployment Pipeline promotion
 
-### Verified endpoint state
+### Verified endpoint state (smoke level)
 
-At audit time, the source SQL Database and its SQL analytics endpoint both contained:
+At audit time, smoke-level verification confirmed matching row counts between the source SQL Database and its SQL analytics endpoint:
 
 | Table | Source SQL Database | SQL analytics endpoint |
 | --- | ---: | ---: |
@@ -270,38 +279,33 @@ The endpoint was therefore current with the transactional source at the time of 
 
 ### Development
 
-Validated results include:
+Validated functional and security tests:
 
-- 847 AdventureWorksLT customers
-- 295 AdventureWorksLT products
-- 32 AdventureWorksLT sample sales-order headers
-- 542 AdventureWorksLT sample sales-order lines
 - transactional order creation
 - duplicate-request protection
-- successful idempotency validation (10 consecutive identical requests returned the same `SalesOrderID` without duplicating data)
-- invalid quantity rejection
-- nonexistent customer rejection
-- nonexistent product rejection
-- complete transaction rollback on failure
+- sequential idempotency validation (10 consecutive identical requests returned the same `SalesOrderID` without duplicating data)
+- invalid quantity rejection with transaction rollback
+- nonexistent customer rejection with transaction rollback
+- nonexistent product rejection with transaction rollback
 - GraphQL read operations
 - stored-procedure GraphQL mutation
 - disabled direct table mutations
 - least-privilege database roles
 - automatic OneLake mirroring
-- current SQL analytics endpoint row counts
+- current SQL analytics endpoint row counts (smoke level)
 
-### Test
+### Test (smoke test and environment isolation)
 
-Validated results include:
+Test validation serves as an environment-isolation and deployment smoke test rather than a full repeat of the Development validation suite:
 
 - SQL Database definition deployed successfully
 - GraphQL API definition deployed successfully
 - associated SQL analytics endpoint created
 - direct table mutations remained disabled
 - stored-procedure mutation remained available
-- minimal reference data created independently
-- SQL procedure execution validated
-- GraphQL mutation execution validated
+- minimal reference data created independently (`1` customer, `1` product)
+- SQL procedure execution smoke-tested
+- GraphQL mutation execution smoke-tested
 - automatic mirroring validated
 - Development operational data was not copied
 
@@ -318,21 +322,22 @@ Data independence was confirmed through different database identifiers, `ClientO
 
 ## CI/CD
 
-The project combines automated GitHub Actions verification with structured Fabric ALM promotion:
+The project combines automated GitHub Actions verification with a manual Fabric ALM promotion gate:
 
+- **Source Control (`Development` -> GitHub `main`):**
+  - Native GitHub source control for Fabric SQL Database project definitions and GraphQL API definitions as code.
 - **Automated Continuous Integration (`.github/workflows/ci.yml`):**
-  - Runs automatically on every `push` to prevent regressions.
+  - Runs automatically on every `push` to `main` to prevent regressions.
   - Executes **`Pytest`** to verify SQL and GraphQL contract invariants (including procedure definitions, constraints, and disabled direct table mutations).
   - Executes **`Ruff`** for Python linting and formatting compliance.
-- **Source Control & Fabric Deployment Pipeline:**
-  - Native GitHub source control for Fabric SQL Database project definitions and GraphQL API definitions as code.
+- **Fabric Deployment Pipeline (`Development -> Test`):**
   - Separate Development and Test workspaces managed through a two-stage Fabric Deployment Pipeline.
-  - Promotion from `Development -> Test` takes place **after GitHub Actions CI passes**, moving definitions and metadata while keeping environment-specific operational data isolated.
+  - Promotion from `Development -> Test` is executed as a **manual promotion after green CI on `main`**, moving definitions and metadata while keeping environment-specific operational data isolated.
 
-The verified promotion path is:
+The verified promotion flow is:
 
 ```text
-GitHub Actions CI (Pytest + Ruff) pass --> Development --> Test
+Development (Git sync to main) --> GitHub Actions CI (Pytest + Ruff) --> Manual Deployment Pipeline (Development -> Test)
 ```
 
 The latest observed deployment completed successfully.
@@ -400,9 +405,11 @@ See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) for operational procedures.
 
 ## Known limitations
 
+- **Single-line order scope:** `ops.CreateSalesOrder` creates one order header and one order line per call. Supporting multi-line orders atomically would require refactoring the procedure to accept a structured collection parameter such as a SQL Table-Valued Parameter (TVP) or JSON array parsed via `OPENJSON` (subject to GraphQL input mapping support).
 - **SQL Database in Microsoft Fabric (Preview):** SQL Database in Fabric, including its promotion through Fabric Deployment Pipelines, is a Preview capability, and platform behavior may evolve prior to General Availability.
 - **Asynchronous OneLake mirroring:** Mirroring from Fabric SQL Database to OneLake is asynchronous, so replication-monitor counts and analytical freshness in the SQL analytics endpoint can temporarily lag behind committed OLTP transactions.
 - **Computed column limitation (`LineTotal`):** Persisted computed columns such as `LineTotal` on `ops.SalesOrderLine` are not exposed in the mirrored SQL analytics endpoint and must be recalculated analytically from `OrderQuantity`, `UnitPrice`, and `UnitPriceDiscount`.
+- **Untested parallel race path:** Sequential retry idempotency is validated (10/10), whereas the `SUCCESS_IDEMPOTENT_RACE_CONDITION` catch block has not been load-tested under parallel concurrent threads.
 - Fabric Trial capacity limits apply.
 - GraphQL can return generic messages for some stored-procedure errors.
 - Stored-procedure arguments appear nullable in the exported GraphQL SDL even when SQL logically requires them.
@@ -413,7 +420,7 @@ See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) for operational procedures.
 
 ## AI-assisted development disclosure
 
-Developed by Kamil Soszka with Microsoft Copilot used as the sole AI-assisted development partner for architecture review, SQL and GraphQL refinement, documentation, validation, and troubleshooting. All environment operations, implementation decisions, testing, and final acceptance were performed by the project owner.
+Developed with AI assistance (Microsoft Copilot); architecture decisions, testing, and final acceptance by the author.
 
 ## Skills demonstrated
 

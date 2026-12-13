@@ -48,7 +48,7 @@ flowchart LR
 | Decision | Rationale & Rejected Alternatives |
 | --- | --- |
 | **Stored procedure (`ops.CreateSalesOrder`) instead of direct GraphQL mutations** | Guarantees retry-safe idempotency (`ClientOrderReference`), authoritative server-side price capture, business-rule validation, and atomic header+line commits with `TRY/CATCH` rollback. *Rejected:* enabling auto-generated GraphQL `create`/`update`/`delete` mutations on `ops.SalesOrder` and `ops.SalesOrderLine`, which cannot enforce multi-table atomicity, server-side pricing, or idempotency. |
-| **Optimistic concurrency control (unique index + `TRY/CATCH`) instead of pessimistic locking** | Supports lock-free fast-path duplicate detection (`SUCCESS_IDEMPOTENT`) and implements deterministic conflict recovery (`SUCCESS_IDEMPOTENT_RACE_CONDITION`) by catching SQL duplicate-key errors `2627`/`2601` (sequential retries validated; concurrent race handler not load-tested). *Rejected:* pessimistic locks (`UPDLOCK`/`HOLDLOCK`/`SERIALIZABLE`), which increase lock contention and deadlock risk under concurrent API bursts. |
+| **Optimistic concurrency control (unique index + `TRY/CATCH`) instead of pessimistic locking** | Supports lock-free fast-path duplicate detection (`SUCCESS_IDEMPOTENT`) and deterministic conflict recovery (`SUCCESS_IDEMPOTENT_RACE_CONDITION`) by catching SQL duplicate-key errors `2627`/`2601`. *Rejected:* pessimistic locks (`UPDLOCK`/`HOLDLOCK`/`SERIALIZABLE`), which increase lock contention and deadlock risk under concurrent API bursts. |
 | **Translytical architecture (Fabric SQL Database + automatic mirroring) instead of traditional ETL** | Eliminates custom ingestion pipelines and batch scheduling by replicating OLTP tables automatically to OneLake, isolating read-only analytical queries on the SQL analytics endpoint. *Rejected:* building and maintaining separate ETL/ELT pipelines (Data Factory or Spark notebooks) to copy transactional tables into a Lakehouse. |
 | **Least-privilege API access (`DENY` direct table DML)** | Separates `ops_api_reader` (`SELECT` only) and `ops_api_writer` (`EXECUTE` on `ops.CreateSalesOrder` with explicit `DENY INSERT/UPDATE/DELETE` on operational tables), preventing any API caller from bypassing procedure rules. *Rejected:* granting `db_datawriter` or direct table DML permissions to the API identity. |
 
@@ -265,7 +265,7 @@ At audit time, smoke-level verification confirmed matching row counts between th
 | `ops.SalesOrder` | 2 | 2 |
 | `ops.SalesOrderLine` | 2 | 2 |
 
-The endpoint was therefore current with the transactional source at the time of validation.
+Row counts matched between the source SQL Database and the SQL analytics endpoint at the time of the check.
 
 ### Mirroring limitations
 
@@ -389,7 +389,7 @@ See [`docs/RESTORE.md`](docs/RESTORE.md) for the restore procedure.
 - Use `executeCreateSalesOrder` for writes.
 - Do not grant direct operational-table DML to the API write identity.
 - Use a new `ClientOrderReference` for each distinct intended order, and safely reuse the same `ClientOrderReference` when retrying failed or timed-out client calls.
-- Inspect the returned `Result` flag (`SUCCESS_CREATED`, `SUCCESS_IDEMPOTENT`, or `SUCCESS_IDEMPOTENT_RACE_CONDITION`) to distinguish initial creation from idempotent retries.
+- Inspect the returned `Result` flag (`SUCCESS_CREATED` vs. idempotent retry codes) to distinguish initial creation from retries.
 - Refresh GraphQL metadata after supported database-schema changes.
 - Monitor OneLake replication before validating analytical freshness.
 - Recalculate `LineTotal` in analytical queries when the mirrored endpoint omits it.
